@@ -392,6 +392,55 @@ out:
     return rc;
 }
 
+/*
+ * Check that result^e mod n == in, i.e. that the result of an RSA-CRT
+ * operation on the (blinded) input is correct. This protects against RSA-CRT
+ * fault attacks (Bellcore attack, see also RFC 9846 Appendix C.3): a single
+ * faulty signature is sufficient to factor the modulus.
+ * This is done in software, so that it is independent of the device that
+ * calculated the result. The exponent is public, so no constant time is
+ * required. The public key is always available when called, since it is
+ * required to set up the blinding.
+ * Returns 1 if the result is correct, 0 if not or on any error.
+ */
+static int ibmca_rsa_check_priv_result(struct ibmca_key *key, BN_CTX *bn_ctx,
+                                       const unsigned char *in,
+                                       const unsigned char *result,
+                                       size_t rsa_size)
+{
+    BIGNUM *n = NULL, *e = NULL, *bn_in, *bn_res, *bn_vrfy;
+    int rc = 0;
+
+    if (ibmca_keymgmt_rsa_pub_as_bn(key, &n, &e) == 0) {
+        ibmca_debug_key(key, "ERROR: ibmca_keymgmt_rsa_pub_as_bn failed");
+        goto out;
+    }
+
+    BN_CTX_start(bn_ctx);
+
+    bn_in = BN_CTX_get(bn_ctx);
+    bn_res = BN_CTX_get(bn_ctx);
+    bn_vrfy = BN_CTX_get(bn_ctx);
+    if (bn_vrfy == NULL ||
+        BN_bin2bn(in, (int)rsa_size, bn_in) == NULL ||
+        BN_bin2bn(result, (int)rsa_size, bn_res) == NULL ||
+        BN_mod_exp(bn_vrfy, bn_res, e, n, bn_ctx) != 1) {
+        ibmca_debug_key(key, "ERROR: BN_CTX_get/BN_bin2bn/BN_mod_exp failed");
+        BN_CTX_end(bn_ctx);
+        goto out;
+    }
+
+    rc = (BN_cmp(bn_vrfy, bn_in) == 0);
+
+    BN_CTX_end(bn_ctx);
+
+out:
+    BN_free(n);
+    BN_free(e);
+
+    return rc;
+}
+
 int ibmca_rsa_priv_with_blinding(struct ibmca_key *key, const unsigned char *in,
                                  unsigned char *out, size_t rsa_size)
 {
@@ -452,6 +501,21 @@ int ibmca_rsa_priv_with_blinding(struct ibmca_key *key, const unsigned char *in,
             ibmca_debug_key(key, "ERROR: ica_rsa_crt failed with: %s",
                             strerror(rc));
             rc = 0;
+            goto out;
+        }
+
+        /*
+         * Verify the result of the RSA-CRT operation by applying the public
+         * key operation to it. It must yield the blinded input again. A
+         * faulty result must never leave this function. On failure the caller
+         * falls back to the OpenSSL implementation, which performs the same
+         * check.
+         */
+        rc = ibmca_rsa_check_priv_result(key, bn_ctx, buf, buf + rsa_size,
+                                         rsa_size);
+        if (rc == 0) {
+            ibmca_debug_key(key,
+                            "ERROR: RSA-CRT result verification failed");
             goto out;
         }
     } else  if (ibmca_keymgmt_rsa_priv_me_valid(&key->rsa.private_me)) {
