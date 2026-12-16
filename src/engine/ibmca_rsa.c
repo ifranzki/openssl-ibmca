@@ -317,13 +317,44 @@ static int ibmca_rsa_init(RSA * rsa)
 static int (*ibmca_rsa_mod_exp_backup)(BIGNUM * r0, const BIGNUM * I, RSA * rsa,
                                        BN_CTX * ctx);
 
+/*
+ * Check that r0^e mod n == I mod n, i.e. that the result r0 of a private key
+ * operation is correct. This protects against RSA-CRT fault attacks (Bellcore
+ * attack): a single faulty result would allow to factor the modulus.
+ * This is done in software, so that it is independent of the device that
+ * calculated r0. The exponent is public, so no constant time is required.
+ */
+static int ibmca_rsa_check_result(const BIGNUM * r0, const BIGNUM * I,
+                                  const BIGNUM * e, const BIGNUM * n,
+                                  BN_CTX * ctx)
+{
+    BIGNUM *vrfy, *i_mod;
+    int ok = 0;
+
+    BN_CTX_start(ctx);
+
+    vrfy = BN_CTX_get(ctx);
+    i_mod = BN_CTX_get(ctx);
+    if (i_mod == NULL)
+        goto out;
+
+    if (!BN_mod_exp(vrfy, r0, e, n, ctx) || !BN_nnmod(i_mod, I, n, ctx))
+        goto out;
+
+    ok = (BN_cmp(vrfy, i_mod) == 0);
+
+out:
+    BN_CTX_end(ctx);
+    return ok;
+}
+
 static int ibmca_rsa_mod_exp(BIGNUM * r0, const BIGNUM * I, RSA * rsa,
                              BN_CTX * ctx)
 {
     int to_return = 0, usebackup = 1;
-    const BIGNUM *d, *n, *p, *q, *dmp1, *dmq1, *iqmp;
+    const BIGNUM *d, *n, *e, *p, *q, *dmp1, *dmq1, *iqmp;
 
-    RSA_get0_key(rsa, &n, NULL, &d);
+    RSA_get0_key(rsa, &n, &e, &d);
     RSA_get0_factors(rsa, &p, &q);
     RSA_get0_crt_params(rsa, &dmp1, &dmq1, &iqmp);
     if (!p || !q || !dmp1 || !dmq1 || !iqmp) {
@@ -335,6 +366,20 @@ static int ibmca_rsa_mod_exp(BIGNUM * r0, const BIGNUM * I, RSA * rsa,
         to_return = ibmca_mod_exp(r0, I, d, n, ctx);
     } else {
         to_return = ibmca_mod_exp_crt(r0, I, p, q, dmp1, dmq1, iqmp, ctx);
+
+        /*
+         * The default OpenSSL rsa_mod_exp() function (which is replaced by
+         * this function) verifies its CRT result, but OpenSSL does not check
+         * the result after returning from the RSA_METHOD, so do it here. A
+         * wrong result must not leave this function, recompute it with the
+         * default OpenSSL implementation instead, which performs the same
+         * check. Like OpenSSL, skip the check if e or n are not available.
+         */
+        if (to_return && e != NULL && n != NULL &&
+            !ibmca_rsa_check_result(r0, I, e, n, ctx)) {
+            BN_clear(r0);
+            to_return = 0;
+        }
     }
 
 err:
